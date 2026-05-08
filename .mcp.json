@@ -1,0 +1,32 @@
+{
+    "mcpServers": {
+        "canva": {
+            "url": "https://mcp.canva.com/mcp",
+            "transport": "http"
+        },
+        "notion": {
+            "url": "https://mcp.notion.com/mcp",
+            "transport": "http"
+        },
+        "recraft": {
+            "command": "npx",
+            "args": [
+                "-y",
+                "recraft-mcp"
+            ],
+            "env": {
+                "RECRAFT_API_TOKEN": "${RECRAFT_API_TOKEN}"
+            }
+        },
+        "exa": {
+            "command": "npx",
+            "args": [
+                "-y",
+                "exa-mcp-server"
+            ],
+            "env": {
+                "EXA_API_KEY": "${EXA_API_KEY}"
+            }
+        }
+    }
+}

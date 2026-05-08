@@ -1,0 +1,165 @@
+{
+  "name": "data-ai-linkedin-skills — Notion → Claude → Publora → Calendar",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveExecutionProgress": true
+  },
+  "nodes": [
+    {
+      "id": "node-1-notion-trigger",
+      "name": "Notion: New 'Ready to Publish' draft",
+      "type": "n8n-nodes-base.notionTrigger",
+      "typeVersion": 1,
+      "position": [240, 320],
+      "parameters": {
+        "event": "pageAddedToDatabase",
+        "databaseId": "={{ $env.NOTION_CONTENT_DB_ID }}",
+        "filters": {
+          "filterValues": [
+            {
+              "key": "Status",
+              "condition": "equals",
+              "value": "Ready to Publish"
+            }
+          ]
+        },
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "notionApi": {
+          "id": "notion-content-ops",
+          "name": "Notion (Content Ops workspace)"
+        }
+      },
+      "notes": "Watches the LinkedIn content calendar database in Notion. Fires once per minute when a page transitions to 'Ready to Publish'. Expected page properties: Title (text), Hook (text), Body (rich text), PostType (select: single-image|carousel|pdf|animated|hot-take), Link (url), ScheduledFor (date), Pillar (select: 1|2|3|4)."
+    },
+    {
+      "id": "node-2-extract-fields",
+      "name": "Extract Notion fields",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3,
+      "position": [460, 320],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "name": "title",        "value": "={{ $json.properties.Title.title[0].plain_text }}",            "type": "string" },
+            { "name": "hook",         "value": "={{ $json.properties.Hook.rich_text[0].plain_text }}",          "type": "string" },
+            { "name": "body",         "value": "={{ $json.properties.Body.rich_text.map(b => b.plain_text).join('\\n') }}", "type": "string" },
+            { "name": "postType",     "value": "={{ $json.properties.PostType.select.name }}",                  "type": "string" },
+            { "name": "link",         "value": "={{ $json.properties.Link.url }}",                              "type": "string" },
+            { "name": "scheduledFor", "value": "={{ $json.properties.ScheduledFor.date.start }}",               "type": "string" },
+            { "name": "pillar",       "value": "={{ $json.properties.Pillar.select.name }}",                    "type": "string" },
+            { "name": "notionPageUrl","value": "={{ $json.url }}",                                              "type": "string" }
+          ]
+        },
+        "options": {}
+      },
+      "notes": "Flattens the Notion page payload into a clean record the downstream nodes can consume without re-traversing nested JSON. If a field is missing, it surfaces here as 'undefined' rather than silently breaking the next node."
+    },
+    {
+      "id": "node-3-claude-skill",
+      "name": "Claude Code: run post-format skill",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 320],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CLAUDE_SKILL_WEBHOOK_URL }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type",  "value": "application/json" },
+            { "name": "Authorization", "value": "Bearer {{ $env.CLAUDE_SKILL_TOKEN }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"skill\": \"post-formats/{{ $json.postType }}\",\n  \"input\": {\n    \"title\": $json.title,\n    \"hook\": $json.hook,\n    \"body\": $json.body,\n    \"link\": $json.link,\n    \"pillar\": $json.pillar,\n    \"notionPageUrl\": $json.notionPageUrl\n  }\n}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "notes": "Invokes the Claude Code SDK in headless mode (or a long-running Claude Code agent exposed via webhook). The endpoint runs the appropriate skill from .claude/skills/post-formats/ and returns: { postBody, firstComment, assetUrl?, scheduledAt }. CLAUDE_SKILL_WEBHOOK_URL points to wherever you host the agent (local n8n machine, Railway, Modal, etc.). 120s timeout because animated/carousel skills hit Recraft + Canva."
+    },
+    {
+      "id": "node-4-publora-post",
+      "name": "Publora: schedule LinkedIn post",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [940, 320],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.publora.com/v1/posts",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type",  "value": "application/json" },
+            { "name": "Authorization", "value": "Bearer {{ $env.PUBLORA_API_KEY }}" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"linkedin\",\n  \"text\": $json.postBody,\n  \"scheduledAt\": $json.scheduledAt,\n  \"firstComment\": $json.firstComment,\n  \"assetUrl\": $json.assetUrl\n}",
+        "options": {}
+      },
+      "notes": "Posts the rendered draft to Publora's REST API. Mirrors the Python lib/publora_client.py contract — same field names, so the two paths stay interchangeable. The asset URL is included only when the upstream skill produced one (carousel PDF, animated MP4, single image PNG)."
+    },
+    {
+      "id": "node-5-gcal-event",
+      "name": "Google Calendar: create publish event",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.2,
+      "position": [1180, 320],
+      "parameters": {
+        "calendar": {
+          "__rl": true,
+          "value": "primary",
+          "mode": "list"
+        },
+        "start":   "={{ $node['Extract Notion fields'].json.scheduledFor }}",
+        "end":     "={{ $node['Extract Notion fields'].json.scheduledFor }}",
+        "summary": "=LinkedIn post — {{ $node['Extract Notion fields'].json.title }}",
+        "additionalFields": {
+          "description": "=Pillar {{ $node['Extract Notion fields'].json.pillar }} | type: {{ $node['Extract Notion fields'].json.postType }}\\n\\nNotion: {{ $node['Extract Notion fields'].json.notionPageUrl }}\\nPublora response: {{ JSON.stringify($json) }}",
+          "transparency": "transparent"
+        }
+      },
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "gcal-vaibhav",
+          "name": "Google Calendar (Vaibhav)"
+        }
+      },
+      "notes": "Creates a 'busy-not-blocking' (transparency=transparent) calendar entry on the publish day so the content cadence is visible at a glance. Title prefixed with 'LinkedIn post —' for grep-ability. Body links back to the originating Notion page so any later debugging is one click away."
+    }
+  ],
+  "connections": {
+    "Notion: New 'Ready to Publish' draft": {
+      "main": [[{ "node": "Extract Notion fields", "type": "main", "index": 0 }]]
+    },
+    "Extract Notion fields": {
+      "main": [[{ "node": "Claude Code: run post-format skill", "type": "main", "index": 0 }]]
+    },
+    "Claude Code: run post-format skill": {
+      "main": [[{ "node": "Publora: schedule LinkedIn post", "type": "main", "index": 0 }]]
+    },
+    "Publora: schedule LinkedIn post": {
+      "main": [[{ "node": "Google Calendar: create publish event", "type": "main", "index": 0 }]]
+    }
+  },
+  "pinData": {},
+  "tags": [
+    { "name": "linkedin", "id": "tag-linkedin" },
+    { "name": "content-ops", "id": "tag-content-ops" }
+  ],
+  "meta": {
+    "instanceId": "data-ai-linkedin-skills"
+  }
+}
